@@ -30,12 +30,18 @@ pub enum GltfAlphaMode {
 
 #[derive(Clone, Debug)]
 pub struct GltfMaterial {
+    /// glTF の素材の番号（既定の素材は None）。VRM 0.x の MToon の値は素材の番号で並ぶ。
+    pub index: Option<usize>,
     pub name: Option<String>,
     pub base_color: [f32; 4],
     pub metallic: f32,
     pub roughness: f32,
     pub base_color_texture: Option<GltfTextureData>,
     pub alpha_mode: GltfAlphaMode,
+    /// `alpha_mode` が Mask の時の切り抜きの境目（glTF の既定は 0.5）。
+    pub alpha_cutoff: f32,
+    /// 素材ごとの拡張（VRM 1.0 の `VRMC_materials_mtoon`、`KHR_materials_unlit` など）。
+    pub extensions_json: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -208,13 +214,17 @@ fn load_from_document(
                 gltf::material::AlphaMode::Blend => GltfAlphaMode::Blend,
             };
 
+            let gm = primitive.material();
             let material = GltfMaterial {
-                name: primitive.material().name().map(|s| s.to_string()),
+                index: gm.index(),
+                name: gm.name().map(|s| s.to_string()),
                 base_color: pbr.base_color_factor(),
                 metallic: pbr.metallic_factor(),
                 roughness: pbr.roughness_factor(),
                 base_color_texture,
                 alpha_mode,
+                alpha_cutoff: gm.alpha_cutoff().unwrap_or(0.5),
+                extensions_json: gm.extensions().map(|ext| serde_json::Value::Object(ext.clone())),
             };
 
             let morph_targets = read_morph_targets(&primitive, buffers, &target_names);

@@ -233,6 +233,11 @@ const M_JELLY: i32 = 7;
 const M_GEL: i32 = 8;
 const M_IRIDESCENT: i32 = 9;
 const M_BAKED: i32 = 10;
+const M_TOON: i32 = 11;
+// 影の境目の詰め方（vertex.rs の pack_toon_band と同じ値。テストで突き合わせる）。
+const TOON_BAND_LEVELS: f32 = 1024.0;
+const TOON_BAND_MIN: f32 = -2.0;
+const TOON_BAND_MAX: f32 = 2.0;
 
 // 薄膜干渉。膜の表と裏で反射した光が干渉して、強め合う波長だけが残る。
 //
@@ -464,6 +469,56 @@ fn gel_shade(in: VertexOutput) -> vec4<f32> {
     return vec4<f32>(col, alpha);
 }
 
+// === アニメ調（M_TOON。VRM の MToon 相当） ===
+// color.rgb = 明るい側の色、material.rgb = 影の側の色（どちらもテクスチャに掛ける）、
+// material.w = 影の境目 [lo, hi]（vertex.rs の pack_toon_band で詰めた値）。
+
+fn unpack_toon_band(w: f32) -> vec2<f32> {
+    let lo = floor(w / TOON_BAND_LEVELS);
+    let hi = w - lo * TOON_BAND_LEVELS;
+    return TOON_BAND_MIN + vec2<f32>(lo, hi) / (TOON_BAND_LEVELS - 1.0) * (TOON_BAND_MAX - TOON_BAND_MIN);
+}
+
+// ★ACES を掛けない（掛けると白が 0.8 ほどに沈み、作者の塗った色にならない）。
+fn toon_shade(in: VertexOutput, tex: vec4<f32>, front_facing: bool) -> vec4<f32> {
+    var n = normalize(in.world_normal);
+    // 半透明は両面で描くので、裏から見えている面は法線を返す（裏が真っ暗になる）。不透明は裏面を捨てるので来ない。
+    if (!front_facing) {
+        n = -n;
+    }
+    let lit = in.color.rgb * tex.rgb;
+    let shade = in.material.rgb * tex.rgb;
+    let band = unpack_toon_band(in.material.w);
+    var col = lit * light_data.ambient_and_count.rgb;
+    var key_found = false;
+    let lc = i32(light_data.ambient_and_count.a);
+    for (var i = 0; i < lc; i = i + 1) {
+        let light = light_data.lights[i];
+        // 平行光だけ（点光源はアバターの塗りに使わない）。
+        if (light.direction_or_position_and_type.w >= 0.5) {
+            continue;
+        }
+        let l = normalize(light.direction_or_position_and_type.xyz);
+        let c = light.color_and_intensity.rgb * light.color_and_intensity.a;
+        let s = clamp((dot(n, l) - band.x) / max(band.y - band.x, 1e-4), 0.0, 1.0);
+        if (key_found) {
+            col = col + lit * c * s;
+        } else {
+            col = col + mix(shade, lit, s) * c;
+            key_found = true;
+        }
+    }
+    if (!key_found) {
+        col = col + lit;
+    }
+    col = clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));
+    let alpha = in.color.a * tex.a;
+    if (camera.resolution.z >= 0.5) {
+        return vec4<f32>(col, alpha);
+    }
+    return vec4<f32>(pow(col, vec3<f32>(1.0 / 2.2)), alpha);
+}
+
 @fragment
 fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
     let model = in.model_id;
@@ -508,6 +563,10 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
             return vec4<f32>(baked, baked_a);
         }
         return vec4<f32>(pow(aces_tonemap(baked), vec3(1.0 / 2.2)), baked_a);
+    }
+
+    if (model == M_TOON) {
+        return toon_shade(in, tex_color, front_facing);
     }
 
     // === 溶解(dissolve/melt): 表面を局所的に溶かして穴を空ける汎用機能 ===
