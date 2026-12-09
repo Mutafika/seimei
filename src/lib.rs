@@ -31,7 +31,7 @@ pub use math::{Point3, BoundingBox, Transform};
 pub use vertex::{GpuVertex, InstanceData, LineVertex};
 pub use vertex::{
     MODEL_STANDARD, MODEL_SKIN, MODEL_HAIR, MODEL_EYE, MODEL_WATER, MODEL_FLUID, MODEL_GLASS,
-    MODEL_JELLY, MODEL_GEL, MODEL_IRIDESCENT, MODEL_BAKED,
+    MODEL_JELLY, MODEL_GEL, MODEL_IRIDESCENT, MODEL_BAKED, MODEL_TOON, TOON_BAND_RANGE, pack_toon_band,
 };
 pub use light::{Light, LightKind, GpuLight, LightHeader, LightStorageData, LightUniform, MAX_LIGHTS};
 pub use mesh::{Vertex, RenderMesh};

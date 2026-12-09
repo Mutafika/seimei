@@ -33,6 +33,9 @@ pub use vrm_anatomy::expression::ExpressionPreset;
 mod spring;
 pub use spring::SpringSystem;
 
+pub mod mtoon;
+pub use mtoon::Toon;
+
 pub mod clips;
 pub mod control;
 pub mod lipsync;
@@ -114,7 +117,53 @@ pub struct VrmPrimitive {
     pub metallic: f32,
     pub roughness: f32,
     pub alpha_blend: bool,
+    /// 透明の扱い（不透明・切り抜き・半透明）と、切り抜きの境目。
+    pub alpha_mode: GltfAlphaMode,
+    pub alpha_cutoff: f32,
     pub texture: Option<TexData>,
+    /// アニメ調の塗り（MToon / 影なし）の値。ふつうの glTF の PBR の素材は None。
+    pub toon: Option<Toon>,
+}
+
+impl VrmPrimitive {
+    /// 透明の扱いを A に焼いたテクスチャ（seimei のシェーダは A がほぼ 0 の所を捨てるだけなので、
+    /// それに合わせる）:
+    /// - 不透明: A を 1 に（テクスチャに A が入っているモデルで、体に穴が開いたり半透明になったりしない）
+    /// - 切り抜き: 境目で 0 か 1 に（境目未満を残すと、まつ毛や髪先の縁に半透明の膜が出る）
+    /// - 半透明: そのまま
+    pub fn texture_with_alpha_mode(&self) -> Option<TexData> {
+        let t = self.texture.as_ref()?;
+        let mut rgba = t.rgba.clone();
+        for px in rgba.chunks_exact_mut(4) {
+            px[3] = alpha_for(&self.alpha_mode, self.alpha_cutoff, px[3]);
+        }
+        Some(TexData { width: t.width, height: t.height, rgba })
+    }
+}
+
+/// 透明の扱いを焼いた A（`texture_with_alpha_mode` の1画素ぶん）。
+fn alpha_for(mode: &GltfAlphaMode, cutoff: f32, a: u8) -> u8 {
+    match mode {
+        GltfAlphaMode::Opaque => 255,
+        GltfAlphaMode::Mask => {
+            if a as f32 >= cutoff.clamp(0.0, 1.0) * 255.0 { 255 } else { 0 }
+        }
+        GltfAlphaMode::Blend => a,
+    }
+}
+
+#[cfg(test)]
+mod alpha_mode_tests {
+    use super::*;
+
+    #[test]
+    fn bakes_the_alpha_mode_into_alpha() {
+        assert_eq!(alpha_for(&GltfAlphaMode::Opaque, 0.5, 0), 255, "不透明は穴を開けない");
+        assert_eq!(alpha_for(&GltfAlphaMode::Mask, 0.5, 127), 0, "境目未満は捨てる");
+        assert_eq!(alpha_for(&GltfAlphaMode::Mask, 0.5, 128), 255, "境目以上は不透明");
+        assert_eq!(alpha_for(&GltfAlphaMode::Mask, 0.0, 0), 255, "境目 0 は全部残す");
+        assert_eq!(alpha_for(&GltfAlphaMode::Blend, 0.5, 77), 77, "半透明はそのまま");
+    }
 }
 
 /// A loaded VRM avatar: renderable primitives + the full-node skeleton needed to
@@ -302,11 +351,18 @@ impl VrmAvatar {
                 metallic: p.material.metallic,
                 roughness: p.material.roughness,
                 alpha_blend: matches!(p.material.alpha_mode, GltfAlphaMode::Blend),
+                alpha_mode: p.material.alpha_mode.clone(),
+                alpha_cutoff: p.material.alpha_cutoff,
                 texture: p.material.base_color_texture.as_ref().map(|t| TexData {
                     width: t.width,
                     height: t.height,
                     rgba: t.rgba.clone(),
                 }),
+                toon: mtoon::read(
+                    p.material.extensions_json.as_ref(),
+                    mtoon::vrm0_props(scene.extensions_json.as_ref(), p.material.index, p.material.name.as_deref()),
+                    p.material.base_color,
+                ),
             });
         }
         if primitives.is_empty() {

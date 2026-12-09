@@ -81,6 +81,41 @@ pub const MODEL_IRIDESCENT: f32 = 9.0;
 /// ライトを足しても「明るくならない」のが正しい振る舞い。
 pub const MODEL_BAKED: f32 = 10.0;
 
+/// アニメ調（VRM の MToon 相当）。明るい側と影の側の2色を、主光との角度で塗り分ける。
+/// 最後に ACES を掛けない＝作者が塗った色（白は白）がそのまま出る。
+///
+/// チャンネルの意味（seimei の作法どおり、このモデルだけ変わる）:
+/// - `color` = 明るい側の色（テクスチャに掛ける）。a は不透明度
+/// - `material.xyz` = 影の側の色（テクスチャに掛ける）
+/// - `material.w` = 影の境目 [lo, hi] を [`pack_toon_band`] で詰めた値。主光との内積 N·L が lo 以下で影、
+///   hi 以上で明るい側、間はなめらかに移る（lo == hi ならくっきり）
+///
+/// 影の境目は最初の平行光（主光）で決める。他の平行光は明るい側の色を足すだけ、環境光は明るい側の色に掛けて足す。
+pub const MODEL_TOON: f32 = 11.0;
+
+/// [`MODEL_TOON`] の影の境目が取れる範囲（N·L の上で。区間は N·L の範囲 [-1, 1] をはみ出してよい）。
+pub const TOON_BAND_RANGE: (f32, f32) = (-2.0, 2.0);
+/// 影の境目の lo・hi を何段に刻むか。★pbr.wgsl の `TOON_BAND_LEVELS` と同じ値にする（テストで確かめる）。
+/// 2 つを `lo の段 × 段数 + hi の段` で 1 つの f32 に詰める＝段数の 2 乗が 2^24（f32 が整数を正確に持てる上限）以下。
+pub const TOON_BAND_LEVELS: f32 = 1024.0;
+
+/// 影の境目 [lo, hi] を `material.w` に詰める（[`MODEL_TOON`] 用）。範囲外は端で止める。
+pub fn pack_toon_band(lo: f32, hi: f32) -> f32 {
+    let (min, max) = TOON_BAND_RANGE;
+    let step = |v: f32| (((v.clamp(min, max) - min) / (max - min)) * (TOON_BAND_LEVELS - 1.0)).round();
+    step(lo) * TOON_BAND_LEVELS + step(hi)
+}
+
+/// [`pack_toon_band`] の逆（pbr.wgsl の `unpack_toon_band` と同じ計算。テスト用）。
+#[cfg(test)]
+fn unpack_toon_band(w: f32) -> (f32, f32) {
+    let (min, max) = TOON_BAND_RANGE;
+    let lo = (w / TOON_BAND_LEVELS).floor();
+    let hi = w - lo * TOON_BAND_LEVELS;
+    let back = |q: f32| min + q / (TOON_BAND_LEVELS - 1.0) * (max - min);
+    (back(lo), back(hi))
+}
+
 /// インスタンスデータ（要素ごとの変換・色・マテリアル）
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -321,5 +356,39 @@ mod line_width_tests {
         let l = LineVertex::wide_layout();
         assert_eq!(l.array_stride, 2 * std::mem::size_of::<LineVertex>() as u64);
         assert_eq!(std::mem::size_of::<LineVertex>(), 32);
+    }
+}
+
+#[cfg(test)]
+mod toon_band_tests {
+    use super::*;
+
+    /// 詰めて戻すと、段の幅（4/1023 ≒ 0.004）の半分以内で元に戻る。端・逆順・同じ値でも。
+    #[test]
+    fn round_trips_within_half_a_step() {
+        let half = (TOON_BAND_RANGE.1 - TOON_BAND_RANGE.0) / (TOON_BAND_LEVELS - 1.0) / 2.0 + 1e-6;
+        for (lo, hi) in [(-0.1, 0.1), (-1.0, 1.0), (0.3, 0.3), (-2.0, 2.0), (0.8, -0.8), (0.0, 0.73)] {
+            let (a, b) = unpack_toon_band(pack_toon_band(lo, hi));
+            assert!((a - lo).abs() <= half && (b - hi).abs() <= half, "({lo}, {hi}) -> ({a}, {b})");
+        }
+        assert_eq!(unpack_toon_band(pack_toon_band(-9.0, 9.0)), TOON_BAND_RANGE, "範囲外は端で止める");
+    }
+
+    /// 詰めた値は f32 が正確に持てる整数に収まる（はみ出すと hi の段が丸めで隣へずれる）。
+    #[test]
+    fn packed_value_is_an_exact_integer() {
+        let top = pack_toon_band(TOON_BAND_RANGE.1, TOON_BAND_RANGE.1);
+        assert!(top < (1u32 << 24) as f32);
+        assert_eq!(top, top.round());
+    }
+
+    /// シェーダの段数と範囲が Rust 側と同じ（片方だけ変えると影の境目が化ける）。
+    #[test]
+    fn shader_uses_the_same_band_constants() {
+        let src = crate::pipeline::SHADER_SOURCE;
+        assert!(src.contains(&format!("const TOON_BAND_LEVELS: f32 = {:.1};", TOON_BAND_LEVELS)), "TOON_BAND_LEVELS");
+        assert!(src.contains(&format!("const TOON_BAND_MIN: f32 = {:.1};", TOON_BAND_RANGE.0)), "TOON_BAND_MIN");
+        assert!(src.contains(&format!("const TOON_BAND_MAX: f32 = {:.1};", TOON_BAND_RANGE.1)), "TOON_BAND_MAX");
+        assert!(src.contains(&format!("const M_TOON: i32 = {};", MODEL_TOON as i32)), "M_TOON");
     }
 }
