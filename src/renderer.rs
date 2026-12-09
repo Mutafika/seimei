@@ -174,17 +174,23 @@ pub const MULTI_DRAW_FEATURES: wgpu::Features = wgpu::Features::INDIRECT_FIRST_I
 type IndirectEntry = [u32; 5];
 const INDIRECT_ENTRY_BYTES: u64 = std::mem::size_of::<IndirectEntry>() as u64;
 
-/// 一括描画の一覧のバッファ（足りなければ作り直す）
+/// 一括描画の一覧のバッファ（足りなければ作り直す）。
+///
+/// 間接描画の使えない所（WebGL2: `DownlevelFlags::INDIRECT_EXECUTION` が無い）では
+/// `INDIRECT` 付きのバッファを作るだけで検証エラーになるので、一括描画を使うまで作らない。
 struct IndirectArgs {
-    buffer: wgpu::Buffer,
+    buffer: Option<wgpu::Buffer>,
     /// 入る件数
     capacity: u64,
     label: &'static str,
 }
 
 impl IndirectArgs {
-    fn new(device: &wgpu::Device, label: &'static str) -> Self {
-        Self { buffer: Self::create(device, label, 64), capacity: 64, label }
+    /// 最初に作るときの件数
+    const INITIAL: u64 = 64;
+
+    fn new(label: &'static str) -> Self {
+        Self { buffer: None, capacity: 0, label }
     }
 
     fn create(device: &wgpu::Device, label: &'static str, entries: u64) -> wgpu::Buffer {
@@ -196,13 +202,18 @@ impl IndirectArgs {
         })
     }
 
-    /// `entries` 件が入るようにする
+    /// `entries` 件が入るようにする（まだ無ければここで初めて作る）
     fn ensure(&mut self, device: &wgpu::Device, entries: u64) {
-        if entries > self.capacity {
-            let cap = entries.next_power_of_two();
-            self.buffer = Self::create(device, self.label, cap);
+        if self.buffer.is_none() || entries > self.capacity {
+            let cap = entries.max(Self::INITIAL).next_power_of_two();
+            self.buffer = Some(Self::create(device, self.label, cap));
             self.capacity = cap;
         }
+    }
+
+    /// `ensure` の後に使う
+    fn buffer(&self) -> &wgpu::Buffer {
+        self.buffer.as_ref().expect("IndirectArgs::ensure を先に呼ぶ")
     }
 }
 
@@ -425,6 +436,9 @@ pub struct Renderer {
     /// 一括描画（`multi_draw_indexed_indirect`・first_instance つき）を使うか。デバイスに
     /// [`MULTI_DRAW_FEATURES`] があるときだけ true にできる（[`Self::set_multi_draw`]）
     multi_draw: bool,
+    /// `draw_indexed` の `base_vertex` が使えるか (WebGL2 は使えない: `DownlevelFlags::BASE_VERTEX`)。
+    /// 使えなければ、ページをつないだまま描かずにメッシュごとに範囲をつなぐ
+    base_vertex: bool,
     /// 一括描画の一覧（既定のビューの不透明・影の深度パス）
     main_indirect: IndirectArgs,
     shadow_indirect: IndirectArgs,
@@ -812,8 +826,8 @@ impl Renderer {
         )?;
 
         let multi_draw = device.features().contains(MULTI_DRAW_FEATURES);
-        let main_indirect = IndirectArgs::new(&device, "Main Indirect Args");
-        let shadow_indirect = IndirectArgs::new(&device, "Shadow Indirect Args");
+        let main_indirect = IndirectArgs::new("Main Indirect Args");
+        let shadow_indirect = IndirectArgs::new("Shadow Indirect Args");
         Ok(Self {
             device,
             queue,
@@ -856,6 +870,9 @@ impl Renderer {
             meshes: HashMap::new(),
             mesh_arena: mesh_arena::MeshArena::new(),
             multi_draw,
+            // デバイスからは下位互換の機能 (downlevel) が引けないので、web は安全側 (WebGL2 でも描ける) に倒す。
+            // WebGPU だと分かっている呼び出し側は `set_base_vertex(true)` で戻せる
+            base_vertex: !cfg!(target_arch = "wasm32"),
             main_indirect,
             shadow_indirect,
             clear_color: wgpu::Color { r: 0.1, g: 0.1, b: 0.15, a: 1.0 },
@@ -984,6 +1001,13 @@ impl Renderer {
     /// 既定は使える限り使う（描画の結果は 1 メッシュ 1 命令と同じ。比べる試験で切り替える）
     pub fn set_multi_draw(&mut self, on: bool) {
         self.multi_draw = on && self.device.features().contains(MULTI_DRAW_FEATURES);
+    }
+
+    /// `draw_indexed` の `base_vertex` を使うか。アダプタの
+    /// `get_downlevel_capabilities().flags.contains(DownlevelFlags::BASE_VERTEX)` を渡す
+    /// (web の既定は false = WebGL2 でも描ける、native の既定は true)
+    pub fn set_base_vertex(&mut self, supported: bool) {
+        self.base_vertex = supported;
     }
 
     /// 一括描画を使っているか
@@ -2506,7 +2530,7 @@ impl Renderer {
                                 bound_page = Some(page);
                             }
                             shadow_pass.multi_draw_indexed_indirect(
-                                &self.shadow_indirect.buffer,
+                                self.shadow_indirect.buffer(),
                                 first as u64 * INDIRECT_ENTRY_BYTES,
                                 count,
                             );
@@ -2524,7 +2548,7 @@ impl Renderer {
                         if !self.shadow_exclude.contains(mesh_id.as_str()) {
                             if let Some(mesh) = self.meshes.get(mesh_id) {
                                 self.bind_mesh_page(&mut shadow_pass, mesh, &mut bound_page);
-                                let (indices, base_vertex) = mesh.page_draw();
+                                let (indices, base_vertex) = self.mesh_draw(mesh);
                                 for (base, run) in visible_runs(&vis, i, j) {
                                     shadow_pass.draw_indexed(indices.clone(), base_vertex, base as u32..(base + run) as u32);
                                 }
@@ -2536,7 +2560,7 @@ impl Renderer {
             }
 
             if !shadow_entries.is_empty() {
-                self.queue.write_buffer(&self.shadow_indirect.buffer, 0, bytemuck::cast_slice(&shadow_entries));
+                self.queue.write_buffer(self.shadow_indirect.buffer(), 0, bytemuck::cast_slice(&shadow_entries));
             }
             self.queue.submit(std::iter::once(encoder.finish()));
         }
@@ -2547,7 +2571,7 @@ impl Renderer {
         ViewBinding {
             camera_bind_group: &self.camera_bind_group,
             instance_buffer: &self.instance_buffer,
-            indirect: self.multi_draw.then_some(&self.main_indirect.buffer),
+            indirect: if self.multi_draw { self.main_indirect.buffer.as_ref() } else { None },
             view_lines: None,
             lines_depth_tested: self.lines_depth_tested,
             line_chunks: self.default_line_chunks.clone(),
@@ -2652,13 +2676,25 @@ impl Renderer {
     }
 
     /// メッシュのページ（頂点とインデックスのバッファ）をつなぐ。直前につないだページと同じなら何もしない
-    fn bind_mesh_page<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, mesh: &MeshInstance, bound: &mut Option<u32>) {
+    fn bind_mesh_page<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>, mesh: &'a MeshInstance, bound: &mut Option<u32>) {
+        if !self.base_vertex {
+            // base_vertex の無い所 (WebGL2) はメッシュの範囲だけをつなぎ、[`Self::mesh_draw`] が 0 から描く
+            pass.set_vertex_buffer(0, mesh.vertex_slice());
+            pass.set_index_buffer(mesh.index_slice(), wgpu::IndexFormat::Uint32);
+            *bound = None;
+            return;
+        }
         if *bound != Some(mesh.slot.page) {
             let p = self.mesh_arena.page(mesh.slot.page);
             pass.set_vertex_buffer(0, p.vertex_buffer.slice(..));
             pass.set_index_buffer(p.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             *bound = Some(mesh.slot.page);
         }
+    }
+
+    /// [`Self::bind_mesh_page`] でつないだ後の `draw_indexed` のインデックスの範囲と `base_vertex`
+    fn mesh_draw(&self, mesh: &MeshInstance) -> (std::ops::Range<u32>, i32) {
+        if self.base_vertex { mesh.page_draw() } else { (0..mesh.index_count, 0) }
     }
 
     fn draw_opaque_meshes<'a>(
@@ -2714,7 +2750,7 @@ impl Renderer {
                     bound_paint = Some(paint_bg as *const _);
                 }
                 self.bind_mesh_page(render_pass, mesh, &mut bound_page);
-                let (indices, base_vertex) = mesh.page_draw();
+                let (indices, base_vertex) = self.mesh_draw(mesh);
                 // 視錐台外のインスタンスを飛ばす。ランの中で「連続して見える区間」だけを
                 // まとめて描く＝インスタンシングの統合を保ったまま間引ける。
                 for (base, run) in visible_runs(vis, i, j) {
@@ -2844,7 +2880,7 @@ impl Renderer {
                 let offset = idx as u64 * instance_size;
                 self.bind_mesh_page(render_pass, mesh, &mut bound_page);
                 render_pass.set_vertex_buffer(1, b.instance_buffer.slice(offset..));
-                let (indices, base_vertex) = mesh.page_draw();
+                let (indices, base_vertex) = self.mesh_draw(mesh);
                 render_pass.draw_indexed(indices, base_vertex, 0..1);
             }
         }
@@ -2893,7 +2929,7 @@ impl Renderer {
                     let offset = idx as u64 * instance_size;
                     self.bind_mesh_page(render_pass, mesh, &mut bound_page);
                     render_pass.set_vertex_buffer(1, b.instance_buffer.slice(offset..));
-                    let (indices, base_vertex) = mesh.page_draw();
+                    let (indices, base_vertex) = self.mesh_draw(mesh);
                     render_pass.draw_indexed(indices, base_vertex, 0..1);
                 } else {
                     let tex_bind_group = self.texture_manager.get_bind_group(mesh.texture_id.as_deref());
@@ -2903,7 +2939,7 @@ impl Renderer {
                     let offset = idx as u64 * instance_size;
                     self.bind_mesh_page(render_pass, mesh, &mut bound_page);
                     render_pass.set_vertex_buffer(1, b.instance_buffer.slice(offset..));
-                    let (indices, base_vertex) = mesh.page_draw();
+                    let (indices, base_vertex) = self.mesh_draw(mesh);
                     render_pass.draw_indexed(indices, base_vertex, 0..1);
                 }
             }
