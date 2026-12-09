@@ -2733,7 +2733,7 @@ dependencies = [
 
 [[package]]
 name = "seimei"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "bytemuck",
  "glam",
@@ -2752,7 +2752,7 @@ dependencies = [
 
 [[package]]
 name = "seimei-math"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "glam",
  "serde",
@@ -3421,7 +3421,7 @@ dependencies = [
 
 [[package]]
 name = "vrm-seimei"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "glam",
  "rayon",
