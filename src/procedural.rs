@@ -79,8 +79,8 @@ pub fn lathe(profile: &[(f32, f32)], segments: u32) -> RenderMesh {
             let b = a + 1;
             let c = a + nn;
             let d = c + 1;
-            mesh.add_triangle(a, c, b);
-            mesh.add_triangle(b, c, d);
+            mesh.add_triangle(a, b, c);
+            mesh.add_triangle(b, d, c);
         }
     }
 
@@ -288,8 +288,8 @@ pub fn torus(major_radius: f32, minor_radius: f32, major_segments: u32, minor_se
             let b = a + 1;
             let c = (j + 1) * (minor_segments + 1) + i;
             let d = c + 1;
-            mesh.add_triangle(a, c, b);
-            mesh.add_triangle(b, c, d);
+            mesh.add_triangle(a, b, c);
+            mesh.add_triangle(b, d, c);
         }
     }
 
@@ -361,8 +361,8 @@ pub fn cylinder(radius: f32, height: f32, segments: u32) -> RenderMesh {
         let b = a + 1;
         let c = a + 2;
         let d = a + 3;
-        mesh.add_triangle(a, c, b);
-        mesh.add_triangle(b, c, d);
+        mesh.add_triangle(a, b, c);
+        mesh.add_triangle(b, d, c);
     }
 
     // Top cap
@@ -383,7 +383,7 @@ pub fn cylinder(radius: f32, height: f32, segments: u32) -> RenderMesh {
         ));
     }
     for i in 0..segments {
-        mesh.add_triangle(top_center, base + i, base + i + 1);
+        mesh.add_triangle(top_center, base + i + 1, base + i);
     }
 
     // Bottom cap
@@ -404,7 +404,7 @@ pub fn cylinder(radius: f32, height: f32, segments: u32) -> RenderMesh {
         ));
     }
     for i in 0..segments {
-        mesh.add_triangle(bot_center, base2 + i + 1, base2 + i);
+        mesh.add_triangle(bot_center, base2 + i, base2 + i + 1);
     }
 
     mesh
@@ -675,6 +675,44 @@ pub fn water_plane(size: f32, y_level: f32, resolution: u32) -> RenderMesh {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// どの形も、三角形の並び（反時計回りが表）が法線と同じ側を向いていること。
+    ///
+    /// ⚠ 逆だと裏面として捨てられ、手前の壁が抜けて筒の内側が見える。
+    ///   法線は正しいままなので、法線だけを見るテストでは気付けない。
+    #[test]
+    fn every_shape_faces_where_its_normals_point() {
+        // 外を上って、口縁を回って、内を下る器。
+        let bowl = [(0.0, -0.6), (0.3, -0.6), (1.0, 0.4), (0.9, 0.4), (0.2, -0.4), (0.0, -0.4)];
+        let shapes = [
+            ("lathe", lathe(&bowl, 24)),
+            ("sphere", sphere(1.0, 24, 16)),
+            ("icosphere", icosphere(1.0, 2)),
+            ("cube", cube(1.0)),
+            ("torus", torus(1.0, 0.3, 24, 12)),
+            ("plane", plane(1.0, 1.0, 2, 2)),
+            ("cylinder", cylinder(0.5, 1.0, 24)),
+            ("rock", rock(1.0, 2, 0.35, 42.0)),
+            ("terrain", terrain(8.0, 16, 1.0)),
+            ("water_plane", water_plane(6.0, 0.0, 4)),
+        ];
+        let reversed = |mesh: &RenderMesh| {
+            let corner = |&i: &u32| &mesh.vertices[i as usize];
+            let is_reversed = |t: &&[u32]| {
+                let [a, b, c] = [&t[0], &t[1], &t[2]].map(|i| corner(i).position.to_dvec3());
+                let normals: glam::DVec3 = t.iter().map(|i| corner(i).normal.to_dvec3()).sum();
+                // 軸の上で潰れた三角形は 0 になるので数えない。
+                (b - a).cross(c - a).dot(normals) < -1e-9
+            };
+            mesh.indices.chunks_exact(3).filter(is_reversed).count()
+        };
+        let wrong: Vec<_> = shapes
+            .iter()
+            .map(|(name, mesh)| (*name, reversed(mesh), mesh.indices.len() / 3))
+            .filter(|(_, reversed, _)| *reversed > 0)
+            .collect();
+        assert!(wrong.is_empty(), "裏返しの面がある（形, 裏返し, 全部）: {wrong:?}");
+    }
 
     /// 円筒の断面を回したら円筒になる。法線が外を向いていること。
     ///
