@@ -14,3 +14,7 @@ Thumbs.db
 # Downloaded / sample VRM assets — large binaries, not redistributed.
 # Examples take the model path as an arg, so the repo doesn't need them.
 *.vrm
+
+# Sinfo (sf) の履歴と作業場所の記録。手元だけに置く
+/.sinfo/
+/.sinfo.bak-*/
