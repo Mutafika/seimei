@@ -3411,8 +3411,8 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vrm-anatomy"
-version = "0.1.0"
-source = "git+https://github.com/Mutafika/vrm-anatomy.git?tag=v0.1.0#2df33c42c8cb149c44af8d9166513d105f270e65"
+version = "0.1.1"
+source = "git+https://github.com/Mutafika/vrm-anatomy.git?tag=v0.1.1#a59700ad2b767dee2d917655e4f30361ffe6b64b"
 dependencies = [
  "serde",
  "serde_json",
