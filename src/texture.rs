@@ -32,6 +32,12 @@ pub const DEFAULT_ARM_ID: &str = "__default_arm__";
 /// なので、スカラー係数ではなくマップで持つ。
 pub const DEFAULT_EMISSIVE_ID: &str = "__default_emissive__";
 
+/// seimei が自分で使う既定のテクスチャか。マップを持たないテクスチャを登録するたびに束ねるので、
+/// 消すと以後の登録が自分の絵を法線・ARM・発光として読んでしまう
+fn is_builtin(id: &str) -> bool {
+    [DEFAULT_TEXTURE_ID, PAINT_NONE_ID, DEFAULT_NORMAL_ID, DEFAULT_ARM_ID, DEFAULT_EMISSIVE_ID].contains(&id)
+}
+
 /// GPU上のテクスチャとバインドグループ
 pub struct GpuTexture {
     pub texture: wgpu::Texture,
@@ -369,15 +375,17 @@ impl TextureManager {
     }
 
     pub fn remove(&mut self, id: &str) {
-        if id == DEFAULT_TEXTURE_ID {
-            warn!("デフォルトテクスチャは削除できません");
+        if is_builtin(id) {
+            warn!("既定のテクスチャは削除できません: {}", id);
             return;
         }
         self.textures.remove(id);
     }
 
+    /// 登録したテクスチャと塗布の組を全部消す（既定の物は残る）
     pub fn clear(&mut self) {
-        self.textures.retain(|k, _| k == DEFAULT_TEXTURE_ID);
+        self.textures.retain(|k, _| is_builtin(k));
+        self.paint_bind_groups.retain(|k, _| is_builtin(k));
     }
 
     pub fn contains(&self, id: &str) -> bool {

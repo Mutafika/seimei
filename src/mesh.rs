@@ -119,7 +119,8 @@ impl RenderMesh {
         self.vertices.is_empty()
     }
 
-    /// GPU用頂点配列を取得
+    /// GPU用頂点配列を取得。接線は持っていないので +X の仮の値を入れる
+    /// （0 だとシェーダの `normalize` が NaN になり、髪の艶と塗布の凹凸が崩れる）
     pub fn gpu_vertices(&self) -> Vec<crate::vertex::GpuVertex> {
         self.vertices
             .iter()
@@ -127,7 +128,7 @@ impl RenderMesh {
                 position: [v.position.x as f32, v.position.y as f32, v.position.z as f32],
                 normal: [v.normal.x as f32, v.normal.y as f32, v.normal.z as f32],
                 uv: v.uv,
-                tangent: [0.0; 4],
+                tangent: [1.0, 0.0, 0.0, 1.0],
                 vertex_color: [1.0, 1.0, 1.0, 1.0],
             })
             .collect()

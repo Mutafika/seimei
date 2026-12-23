@@ -356,14 +356,11 @@ fn extract_nodes(document: &gltf::Document) -> Vec<GltfNodeInfo> {
     }
 
     let mut nodes: Vec<GltfNodeInfo> = document.nodes().map(|node| {
-        let (translation, rotation, scale) = match node.transform() {
-            gltf::scene::Transform::Decomposed { translation, rotation, scale } => {
-                (translation, rotation, scale)
-            }
-            gltf::scene::Transform::Matrix { matrix } => {
-                ([matrix[3][0], matrix[3][1], matrix[3][2]], [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0])
-            }
-        };
+        let (translation, mut rotation, scale) = node.transform().decomposed();
+        // `matrix` で書いたノードは拡大で割って回転を取り出すので、潰れた軸（拡大 0）があると決まらず NaN になる
+        if rotation.iter().any(|v| !v.is_finite()) {
+            rotation = glam::Quat::IDENTITY.to_array();
+        }
         GltfNodeInfo {
             name: node.name().unwrap_or("").to_string(),
             index: node.index(),
@@ -426,5 +423,27 @@ mod tests {
     #[test]
     fn test_meter_to_mm_scale() {
         assert!((1.0 * METER_TO_MM - 1000.0).abs() < 1e-10);
+    }
+
+    /// `matrix` で書いたノードも、移動・回転・拡大に分けて読む
+    #[test]
+    fn matrix_nodes_keep_rotation_and_scale() {
+        let nodes = |matrix: serde_json::Value| {
+            let json = serde_json::json!({ "asset": { "version": "2.0" }, "nodes": [{ "matrix": matrix }] });
+            let gltf = gltf::Gltf::from_slice(json.to_string().as_bytes()).expect("glTF");
+            extract_nodes(&gltf.document)
+        };
+        let near = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5);
+
+        // X 軸まわり 90 度 × 2 倍、移動 (1, 2, 3)。列優先
+        let n = &nodes(serde_json::json!([2, 0, 0, 0, 0, 0, 2, 0, 0, -2, 0, 0, 1, 2, 3, 1]))[0];
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        assert_eq!(n.translation, [1.0, 2.0, 3.0]);
+        assert!(near(&n.rotation, &[half, 0.0, 0.0, half]), "回転 {:?}", n.rotation);
+        assert!(near(&n.scale, &[2.0; 3]), "拡大 {:?}", n.scale);
+
+        // 潰した軸があると回転は決まらない。NaN を骨へ流さず、無回転として読む
+        let n = &nodes(serde_json::json!([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]))[0];
+        assert_eq!((n.rotation, n.scale[1]), ([0.0, 0.0, 0.0, 1.0], 0.0));
     }
 }

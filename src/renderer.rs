@@ -69,10 +69,11 @@ impl MeshInstance {
         self.vertex_page.slice(start..start + self.vertex_count as u64 * b)
     }
 
-    /// このメッシュのインデックスだけの切り出し（`set_index_buffer` に渡す・`Uint32`）
+    /// このメッシュのインデックスだけの切り出し（`set_index_buffer` に渡す・`Uint32`）。
+    /// wgpu は空の範囲をつなぐと panic するので、隠してある（`index_count` が 0 の）間も 1 つぶんは含める
     pub fn index_slice(&self) -> wgpu::BufferSlice<'_> {
         let start = self.slot.first_index as u64 * 4;
-        self.index_page.slice(start..start + self.index_count as u64 * 4)
+        self.index_page.slice(start..start + self.index_count.max(1) as u64 * 4)
     }
 
     /// ページをつないだまま描くときの `draw_indexed` のインデックスの範囲と `base_vertex`
@@ -957,21 +958,28 @@ impl Renderer {
 
     // ── メッシュ管理 ──
 
-    /// メッシュを追加
+    /// メッシュを追加。同じ id があれば置き換え（テクスチャは渡した物になり、塗布は外れる。カリングの設定は残る）。
+    /// 空のメッシュは、登録済みの id なら前の形を隠し、そうでなければ何もしない
     pub fn add_mesh(&mut self, id: &str, mesh: &RenderMesh, texture_id: Option<String>) {
         if mesh.is_empty() {
-            return;
+            self.hide_mesh(id);
+        } else {
+            self.place_mesh(id, mesh, &mesh.gpu_vertices());
         }
+        if let Some(m) = self.meshes.get_mut(id) {
+            m.texture_id = texture_id;
+            m.paint_texture_id = None;
+        }
+    }
 
-        let gpu_vertices: Vec<GpuVertex> = mesh.gpu_vertices();
-
-        // 同じ id の前のメッシュの範囲は空きに戻す（置き換え）
-        let cull = self.meshes.get(id).map_or(true, |m| m.cull);
-        if let Some(old) = self.meshes.remove(id) {
+    /// 新しい範囲を取ってメッシュを書く。同じ id の前の範囲は空きに戻し、設定（テクスチャ・塗布・カリング）は引き継ぐ
+    fn place_mesh(&mut self, id: &str, mesh: &RenderMesh, vertices: &[GpuVertex]) {
+        let old = self.meshes.remove(id);
+        if let Some(old) = &old {
             self.mesh_arena.free(&old.slot);
         }
-        let slot = self.mesh_arena.alloc(&self.device, gpu_vertices.len() as u32, mesh.indices.len() as u32);
-        self.mesh_arena.write(&self.queue, &slot, &gpu_vertices, &mesh.indices);
+        let slot = self.mesh_arena.alloc(&self.device, vertices.len() as u32, mesh.indices.len() as u32);
+        self.mesh_arena.write(&self.queue, &slot, vertices, &mesh.indices);
         let page = self.mesh_arena.page(slot.page);
         let (vertex_page, index_page) = (page.vertex_buffer.clone(), page.index_buffer.clone());
         self.shadow_inputs_generation += 1;
@@ -979,13 +987,27 @@ impl Renderer {
             slot,
             vertex_page,
             index_page,
-            vertex_count: gpu_vertices.len() as u32,
+            vertex_count: vertices.len() as u32,
             index_count: mesh.indices.len() as u32,
-            texture_id,
-            paint_texture_id: None,
+            texture_id: old.as_ref().and_then(|m| m.texture_id.clone()),
+            paint_texture_id: old.as_ref().and_then(|m| m.paint_texture_id.clone()),
             aabb: mesh_aabb(mesh),
-            cull,
+            cull: old.as_ref().is_none_or(|m| m.cull),
         });
+    }
+
+    /// 登録済みの形を隠す。範囲と設定は残すので、形を渡し直せば戻る（描く側は [`Self::drawable`] で飛ばす）。
+    /// もう隠れているなら何もしない（空の形を毎フレーム渡されても、影を描き直さない）
+    fn hide_mesh(&mut self, id: &str) {
+        if let Some(m) = self.meshes.get_mut(id).filter(|m| m.index_count > 0) {
+            m.index_count = 0;
+            self.shadow_inputs_generation += 1;
+        }
+    }
+
+    /// 描く形。登録していない id と、隠してある形は `None`
+    fn drawable(&self, id: &str) -> Option<&MeshInstance> {
+        self.meshes.get(id).filter(|m| m.index_count > 0)
     }
 
     /// 視錐台カリングの対象から外す（compute で頂点を書き換えるメッシュ用）。
@@ -1062,12 +1084,12 @@ impl Renderer {
         self.texture_manager.update_rgba(&self.queue, id, width, height, rgba);
     }
 
-    /// メッシュの頂点データを更新
+    /// メッシュの頂点データを更新。空のメッシュを渡すと前の形を隠す（形を渡し直せば戻る）
     pub fn update_mesh_vertices(&mut self, id: &str, mesh: &RenderMesh) {
         self.update_mesh_vertices_colored(id, mesh, None);
     }
 
-    /// 頂点カラー付きでメッシュ頂点を更新
+    /// 頂点カラー付きでメッシュ頂点を更新（足りない分は白）。テクスチャ・塗布・カリングの設定は、形が大きくなっても残る
     pub fn update_mesh_vertices_colored(
         &mut self,
         id: &str,
@@ -1075,19 +1097,13 @@ impl Renderer {
         vertex_colors: Option<&[[f32; 4]]>,
     ) {
         if mesh.is_empty() {
+            self.hide_mesh(id);
             return;
         }
-        let gpu_vertices: Vec<GpuVertex> = mesh.vertices.iter().enumerate()
-            .map(|(i, v)| GpuVertex {
-                position: [v.position.x as f32, v.position.y as f32, v.position.z as f32],
-                normal: [v.normal.x as f32, v.normal.y as f32, v.normal.z as f32],
-                uv: v.uv,
-                tangent: [1.0, 0.0, 0.0, 1.0],
-                vertex_color: vertex_colors
-                    .and_then(|c| c.get(i).copied())
-                    .unwrap_or([1.0, 1.0, 1.0, 1.0]),
-            })
-            .collect();
+        let mut gpu_vertices = mesh.gpu_vertices();
+        for (v, color) in gpu_vertices.iter_mut().zip(vertex_colors.unwrap_or_default()) {
+            v.vertex_color = *color;
+        }
         // 取ってある範囲に頂点・インデックスとも収まるなら書き直すだけ（GPU 確保を避ける）。
         // 重要: 縮小時はインデックスと index_count も更新しないと、旧トポロジで古い頂点を
         // 描き続けてメッシュが消えない（潰しメッシュで隠せない）。
@@ -1105,11 +1121,7 @@ impl Renderer {
             e.aabb = mesh_aabb(mesh); // 形が変わったら境界箱も追随（古いままだと消える）
             return;
         }
-        let texture_id = self.meshes.get(id).and_then(|m| m.texture_id.clone());
-        if let Some(old) = self.meshes.remove(id) {
-            self.mesh_arena.free(&old.slot);
-        }
-        self.add_mesh(id, mesh, texture_id);
+        self.place_mesh(id, mesh, &gpu_vertices);
     }
 
     /// メッシュを削除
@@ -1255,17 +1267,16 @@ impl Renderer {
         Ok(())
     }
 
-    /// シャドウ深度パスを止める。ライトVPを単位行列へ戻すので本描画のサンプルも範囲外＝影なしに
-    /// 戻る（古い深度が焼き付いたままにならない）。
+    /// シャドウ深度パスを止める。本描画も影を読まなくなる（古い深度が焼き付いたままにならない）。
     pub fn disable_shadow_map(&mut self) {
         self.shadow_enabled = false;
         self.shadow_drawn_key.store(0, std::sync::atomic::Ordering::Relaxed);
-        self.update_shadow_matrix([
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ]);
+        self.clear_shadow_cascades();
+    }
+
+    /// 影なし（カスケード 0 枚）にする
+    fn clear_shadow_cascades(&mut self) {
+        self.update_shadow_cascades(&[], [0.0; 4], [0.0; 4]);
     }
 
     /// シャドウ深度パスが動いているか
@@ -1325,8 +1336,13 @@ impl Renderer {
     }
 
     /// 方向光のライトVP行列を更新（深度パスの投影＝本描画のサンプル座標の両方に効く）。
-    /// 単位行列を入れると uv が範囲外に落ちて影なしになる＝屋内プリセットの既定。
+    /// 単位行列は「影なし」の印＝屋内プリセットの既定。
     pub fn update_shadow_matrix(&mut self, light_view_proj: [[f32; 4]; 4]) {
+        // そのまま使うと世界座標 -1..1 が影の範囲になり、1 単位ほどの小さい場面に影が落ちる
+        if light_view_proj == glam::Mat4::IDENTITY.to_cols_array_2d() {
+            self.clear_shadow_cascades();
+            return;
+        }
         // 単一VP＝カスケード1枚（遠端は実質無限）。従来の呼び元をそのまま生かす。
         self.update_shadow_cascades(&[light_view_proj], [f32::MAX; 4], [0.0015; 4]);
     }
@@ -2182,23 +2198,7 @@ impl Renderer {
         // ポストプロセス有効時は HDR(Rgba16Float, 単一サンプル)へ描くので、ここを誤ると
         // 「Render pipeline targets are incompatible with render pass」で落ちる。
         if msaa_changed || post_changed {
-            let count = self.scene_sample_count();
-            if !self.quality_settings.needs_post_process() && count > 1 {
-                let (tex, view) = Self::create_msaa_texture_impl(
-                    &self.device, self.width, self.height, self.surface_format, count,
-                );
-                self.msaa_texture = Some(tex);
-                self.msaa_view = Some(view);
-            } else {
-                self.msaa_texture = None;
-                self.msaa_view = None;
-            }
-            let (dt, dv) = Self::create_depth_texture_impl(
-                &self.device, self.width, self.height, count,
-            );
-            self.depth_texture = dt;
-            self.depth_view = dv;
-
+            self.rebuild_scene_targets();
             self.rebuild_pipelines()?;
         }
 
@@ -2277,21 +2277,24 @@ impl Renderer {
         self.height = ((self.base_height as f32 * s).round() as u32).max(16);
     }
 
+    /// シーンの描き先（深度と MSAA の色）を、今の大きさと [`Self::scene_sample_count`] で作り直す。
+    /// 設定の MSAA の値をそのまま使わないこと: 後処理があると 1 サンプルの HDR へ描くので、サンプル数が食い違って落ちる。
+    fn rebuild_scene_targets(&mut self) {
+        let (width, height, samples) = (self.width, self.height, self.scene_sample_count());
+        (self.depth_texture, self.depth_view) = Self::create_depth_texture_impl(&self.device, width, height, samples);
+        (self.msaa_texture, self.msaa_view) = if samples > 1 {
+            let (texture, view) =
+                Self::create_msaa_texture_impl(&self.device, width, height, self.surface_format, samples);
+            (Some(texture), Some(view))
+        } else {
+            (None, None)
+        };
+    }
+
     /// 内部レンダーターゲット（深度/MSAA/PP/scene_copy）を現在の self.width/height で作り直す。
     fn rebuild_targets(&mut self) {
         let (width, height) = (self.width, self.height);
-        let msaa_count = self.quality_settings.msaa.count();
-        let (dt, dv) = Self::create_depth_texture_impl(&self.device, width, height, msaa_count);
-        self.depth_texture = dt;
-        self.depth_view = dv;
-
-        if msaa_count > 1 {
-            let (mt, mv) = Self::create_msaa_texture_impl(
-                &self.device, width, height, self.surface_format, msaa_count,
-            );
-            self.msaa_texture = Some(mt);
-            self.msaa_view = Some(mv);
-        }
+        self.rebuild_scene_targets();
 
         if let Some(pp) = &mut self.post_process {
             let pp_depth_view = self.depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -2510,7 +2513,7 @@ impl Renderer {
                                 j += 1;
                             }
                             if !self.shadow_exclude.contains(mesh_id.as_str()) {
-                                if let Some(mesh) = self.meshes.get(mesh_id) {
+                                if let Some(mesh) = self.drawable(mesh_id) {
                                     for (base, run) in visible_runs(&vis, i, j) {
                                         match segments.last_mut() {
                                             Some(g) if g.0 == mesh.slot.page => g.2 += 1,
@@ -2546,7 +2549,7 @@ impl Renderer {
                         }
                         // 除外指定(遠景板等)は影を落とさない＝シーン全体を覆う偽の影を防ぐ。
                         if !self.shadow_exclude.contains(mesh_id.as_str()) {
-                            if let Some(mesh) = self.meshes.get(mesh_id) {
+                            if let Some(mesh) = self.drawable(mesh_id) {
                                 self.bind_mesh_page(&mut shadow_pass, mesh, &mut bound_page);
                                 let (indices, base_vertex) = self.mesh_draw(mesh);
                                 for (base, run) in visible_runs(&vis, i, j) {
@@ -2737,7 +2740,7 @@ impl Renderer {
             while j < opaque.len() && &opaque[j].0 == mesh_id {
                 j += 1;
             }
-            if let Some(mesh) = self.meshes.get(mesh_id) {
+            if let Some(mesh) = self.drawable(mesh_id) {
                 let tex_bind_group = self.texture_manager.get_bind_group(mesh.texture_id.as_deref());
                 if bound_tex != Some(tex_bind_group as *const _) {
                     render_pass.set_bind_group(2, tex_bind_group, &[]);
@@ -2782,7 +2785,7 @@ impl Renderer {
             while j < opaque.len() && &opaque[j].0 == mesh_id {
                 j += 1;
             }
-            if let Some(mesh) = self.meshes.get(mesh_id) {
+            if let Some(mesh) = self.drawable(mesh_id) {
                 let tex = self.texture_manager.get_bind_group(mesh.texture_id.as_deref());
                 let paint = self.texture_manager.get_paint_bind_group(mesh.paint_texture_id.as_deref());
                 for (base, run) in visible_runs(vis, i, j) {
@@ -2830,7 +2833,7 @@ impl Renderer {
         }
     }
 
-    /// 不透明区間の draw call 数（＝連続同一 mesh_id ランの数・存在するメッシュのみ）。
+    /// 不透明区間の draw call 数（＝連続同一 mesh_id ランの数・描く形があるメッシュのみ）。
     /// bamiri 側が mesh_id で安定グルーピングすると共有 def が n→1 に統合されることを
     /// ヘッドレスで検証するための stats。描画ロジックと同じラン走査を通す。
     pub fn opaque_draw_call_count(&self, instances: &[(String, InstanceData)], opaque_count: usize) -> usize {
@@ -2843,7 +2846,7 @@ impl Renderer {
             while j < opaque.len() && &opaque[j].0 == mesh_id {
                 j += 1;
             }
-            if self.meshes.contains_key(mesh_id) {
+            if self.drawable(mesh_id).is_some() {
                 count += 1;
             }
             i = j;
@@ -2876,7 +2879,7 @@ impl Renderer {
                 continue; // ガラス(誘電体透過)メッシュのみ深度先書き
             }
             let idx = opaque_count + i;
-            if let Some(mesh) = self.meshes.get(mesh_id) {
+            if let Some(mesh) = self.drawable(mesh_id) {
                 let offset = idx as u64 * instance_size;
                 self.bind_mesh_page(render_pass, mesh, &mut bound_page);
                 render_pass.set_vertex_buffer(1, b.instance_buffer.slice(offset..));
@@ -2905,7 +2908,7 @@ impl Renderer {
 
         for (i, (mesh_id, _)) in instances[opaque_count..].iter().enumerate() {
             let idx = opaque_count + i;
-            if let Some(mesh) = self.meshes.get(mesh_id) {
+            if let Some(mesh) = self.drawable(mesh_id) {
                 let m = instances[idx].1.model_id;
                 let is_refr = use_refraction && (m == crate::MODEL_WATER || m == crate::MODEL_FLUID);
                 let want_mode = if is_refr { 2u8 } else { 1u8 };
