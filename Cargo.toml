@@ -36,6 +36,6 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 [dev-dependencies]
 # WGSL をテスト時に検証する（シェーダは実行時までコンパイルされないので、
 # これが無いと構文エラーが「起動したら真っ黒」として出てくる）。
-naga = { version = "30", features = ["wgsl-in"] }
+naga = { version = "30", features = ["wgsl-in", "glsl-out"] }
 # GPU を使うテスト（tests/wide_lines_gpu.rs）で wgpu の async を待つ
 pollster = "0.4"

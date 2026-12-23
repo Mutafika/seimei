@@ -6,17 +6,19 @@
 //!
 //! ここが落ちたら、パイプラインを疑う前にまずシェーダを疑うこと。
 
+use naga::back::glsl;
 use naga::front::wgsl;
-use naga::valid::{Capabilities, ValidationFlags, Validator};
+use naga::valid::{Capabilities, ModuleInfo, ValidationFlags, Validator};
 
-fn check(name: &str, src: &str) {
+fn check(name: &str, src: &str) -> (naga::Module, ModuleInfo) {
     let module = match wgsl::parse_str(src) {
         Ok(m) => m,
         Err(e) => panic!("{name}: WGSL の構文が通らない:\n{}", e.emit_to_string(src)),
     };
     let mut v = Validator::new(ValidationFlags::all(), Capabilities::all());
-    if let Err(e) = v.validate(&module) {
-        panic!("{name}: WGSL の検証に落ちた:\n{e:?}");
+    match v.validate(&module) {
+        Ok(info) => (module, info),
+        Err(e) => panic!("{name}: WGSL の検証に落ちた:\n{e:?}"),
     }
 }
 
@@ -45,4 +47,21 @@ fn wide_line_compiles() {
 #[test]
 fn line_compiles() {
     check("line", seimei::pipeline::LINE_SHADER_SOURCE);
+}
+
+/// 本描画のシェーダが WebGL2（GLSL ES 3.00）へ訳せること。訳せない書き方はブラウザで動かすまで分からない
+#[test]
+fn pbr_translates_to_webgl2() {
+    let (module, info) = check("pbr.wgsl", seimei::SHADER_SOURCE);
+    let options = glsl::Options {
+        version: glsl::Version::Embedded { version: 300, is_webgl: true },
+        ..Default::default()
+    };
+    for (stage, entry) in [(naga::ShaderStage::Vertex, "vs_main"), (naga::ShaderStage::Fragment, "fs_main")] {
+        let pipeline = glsl::PipelineOptions { shader_stage: stage, entry_point: entry.into(), multiview: None };
+        let mut out = String::new();
+        glsl::Writer::new(&mut out, &module, &info, &options, &pipeline, Default::default())
+            .and_then(|mut w| w.write())
+            .unwrap_or_else(|e| panic!("{entry}: WebGL2 へ訳せない: {e}"));
+    }
 }

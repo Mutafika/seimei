@@ -9,6 +9,7 @@
 pub use seimei_math::math;
 pub mod vertex;
 pub mod light;
+pub mod environment;
 pub mod mesh;
 pub use seimei_math::ray;
 pub mod camera;
@@ -34,6 +35,7 @@ pub use vertex::{
     MODEL_JELLY, MODEL_GEL, MODEL_IRIDESCENT, MODEL_BAKED, MODEL_TOON, TOON_BAND_RANGE, pack_toon_band,
 };
 pub use light::{Light, LightKind, GpuLight, LightHeader, LightStorageData, LightUniform, MAX_LIGHTS};
+pub use environment::Environment;
 pub use mesh::{Vertex, RenderMesh};
 pub use ray::{Ray, RayHit};
 pub use camera::{Camera, CameraUniform};

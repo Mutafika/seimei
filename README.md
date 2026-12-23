@@ -11,6 +11,7 @@ UI-agnostic 3D rendering library — wgpu + glam.
 ## Features
 
 - PBR レンダリングパイプライン（シャドウマッピング、MSAA 対応）
+- 周りの景色の映り込み（`QualitySettings::ibl`）: 金属・艶のある物・ガラスに空や地面が映り、環境光も面の向きで変わる。景色は `Environment::from_fn`（方向 → 明るさ）で作って `Renderer::set_environment` で入れ替える。入れなければ薄曇りの屋外
 - 追加の描画ビュー（`RenderView`）: 同じシーンを別のカメラで、同じフレーム・同じ submit の中に描く（分割画面・別ウインドウのビュー用。影・空・ポストプロセスなし）。ビューだけの線（`update_view_lines`・面より手前・プレビュー線より下）も持てる
 - glTF メッシュロード（`gltf` feature、デフォルト有効）
 - プロシージャルメッシュ生成（terrain / water plane / rock）

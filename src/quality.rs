@@ -73,6 +73,8 @@ pub struct QualitySettings {
     pub shadow: ShadowQuality,
     pub normal_mapping: bool,
     pub emissive: bool,
+    /// 周りの景色の映り込み。金属・艶のある物・ガラスに空や地面が映り、環境光も面の向きで変わる。
+    /// 景色は [`Renderer::set_environment`](crate::Renderer::set_environment) で入れ替える（入れなければ薄曇りの屋外）
     pub ibl: bool,
     pub skybox: bool,
     pub ssao: bool,

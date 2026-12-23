@@ -12,7 +12,7 @@ struct CameraUniform {
     skin_params: vec4<f32>,
     // レンダFX: x=髪異方性強度(0=OFF), y=瞳角膜艶倍率(1=通常), z=グレード強度(composite用), w=予備。
     fx_params: vec4<f32>,
-    // レンダFX2: x=リムライト強度(0=OFF), y=DoF量(composite用), z/w=予備。
+    // レンダFX2: x=リムライト強度(0=OFF), y=DoF量(composite用), z=濡れデバッグ, w=周りの景色を映すか(1/0)。
     fx_params2: vec4<f32>,
     // 溶解の焼き点: xyz=world座標の溶解中心, w=熱(0..1)。この点の近傍だけ溶け縁を焦がし光らせる。
     melt: vec4<f32>,
@@ -58,6 +58,19 @@ struct ShadowUniform {
 };
 @group(1) @binding(3)
 var<uniform> shadow: ShadowUniform;
+
+// 周りの景色（src/environment.rs が焼く）。段は映す面の粗さで、0 = 鏡、最後 = 粗さ 1。
+// 明るさは全方向の平均が 1 なので、環境光の色を掛けて使う。
+@group(1) @binding(4)
+var t_env: texture_cube<f32>;
+@group(1) @binding(5)
+var s_env: sampler;
+const ENV_LAST_LOD: f32 = 5.0;
+
+/// 粗さ `roughness` の面に映る、向き `d` の景色。粗さ 1 は、つや消しの面が向き `d` から受ける環境光と同じ。
+fn environment(d: vec3<f32>, roughness: f32) -> vec3<f32> {
+    return textureSampleLevel(t_env, s_env, d, roughness * ENV_LAST_LOD).rgb;
+}
 
 /// 影係数 0..1（0=完全な影 / 1=陽当たり）。3x3 PCF で縁を柔らかくする。
 /// ライト空間の外・カスケード0枚（未設定）の画素は 1.0＝影なし。
@@ -207,6 +220,16 @@ fn geometry_smith(n_dot_v: f32, n_dot_l: f32, roughness: f32) -> f32 {
 // Schlick フレネル近似
 fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
     return f0 + (1.0 - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+
+// 景色のうち鏡面で返る割合。GGX の広がりとフレネルを積分した値の近似（Karis 2014）に、
+// 粗い面の凹凸の中で何度も跳ね返って出てくるぶんを足した物（無いと粗い金属が暗く沈む）。
+fn environment_reflectance(f0: vec3<f32>, roughness: f32, n_dot_v: f32) -> vec3<f32> {
+    let r = roughness * vec4<f32>(-1.0, -0.0275, -0.572, 0.022) + vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let a = min(r.x * r.x, exp2(-9.28 * n_dot_v)) * r.x + r.y;
+    let scale = r.z - 1.04 * a;
+    let bias = r.w + 1.04 * a;
+    return (f0 * scale + bias) * (1.0 + f0 * (1.0 / (scale + bias) - 1.0));
 }
 
 // ACES トーンマッピング
@@ -759,6 +782,10 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     // 暗室モード: アンビエントを大幅減衰（微小環境光のみ）
     let f_ambient = fresnel_schlick(n_dot_v, f0);
     let kd_ambient = (1.0 - f_ambient) * (1.0 - metallic);
+    // ガラスの透過アルファ: 透過量 = transmission * (1 - fresnel反射率)。ほかの材は transmission が 0 で、1 になる
+    let glass_alpha = 1.0 - transmission * (1.0 - (f_ambient.x + f_ambient.y + f_ambient.z) / 3.0);
+    // 薄膜干渉の色（干渉モデル以外は白）
+    let film_tint = mix(vec3<f32>(1.0), thin_film(film_d, n_dot_v), film_amt);
     var ambient_base = light_data.ambient_and_count.rgb;
     if (is_dark_room) {
         ambient_base = ambient_base * 0.02;
@@ -768,8 +795,20 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     // 全世界ビカビカ(firefly)防止で肌系のみ・強度は wet(筋ムラ込み)に比例。
     let wet_env_f = 0.02 + 0.98 * pow(1.0 - n_dot_v, 3.0);
     let wet_env = ambient_base * wet_env_f * wet * 1.5 * select(0.0, 1.0, wet_new && is_sss && !dbg_no_env);
+    var ambient_diffuse = kd_ambient * albedo;
+    var ambient_reflect = f_ambient * 0.1;
+    if (camera.fx_params2.w > 0.5) {
+        // 映り込みは標準材・ガラス・干渉膜だけ。肌・髪・瞳・ゼリーは自前の艶を持つので、向きの付いた環境光だけ受ける。
+        if (model == M_STANDARD || is_transmission || is_iridescent) {
+            let reflectance = environment_reflectance(f0, rough_s, abs(dot(n, v)));
+            ambient_diffuse = (1.0 - reflectance) * (1.0 - metallic) * albedo;
+            // ガラスは後で透過アルファが掛かって映り込みまで薄まるので、そのぶんを先に戻しておく。
+            ambient_reflect = environment(reflect(-v, n), rough_s) * reflectance * film_tint / glass_alpha;
+        }
+        ambient_diffuse = ambient_diffuse * environment(n, 1.0);
+    }
     // 環境光には素材の AO（ARM.r）を掛ける＝溝や葉の根元が環境光で浮かなくなる（無マップは1.0）。
-    let ambient = ambient_base * arm.r * (kd_ambient * albedo + f_ambient * 0.1) + wet_env;
+    let ambient = ambient_base * arm.r * (ambient_diffuse + ambient_reflect) + wet_env;
 
     var lo = vec3(0.0);
 
@@ -894,7 +933,7 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
         // 薄膜干渉: 鏡面を干渉色で染める。⚠ 拡散には乗せないこと。
         //   干渉は膜の表裏で反射した光が起こすので、中へ入って散った光（＝拡散）には出ない。
         //   拡散まで虹にすると、プラスチックの玩具になる。
-        let spec_iri = spec_ggx * mix(vec3<f32>(1.0), thin_film(film_d, n_dot_v), film_amt);
+        let spec_iri = spec_ggx * film_tint;
         let spec_term = select(select(spec_ggx, spec_hair, is_hair), spec_iri, is_iridescent);
 
         // 拡散は per-channel（SSS赤方シフト）、鏡面は上の spec_term（髪/瞳で切替）。
@@ -975,11 +1014,7 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     // (穴は discard で表現済み。alpha を下げると blend パスで薄まってしまう)。
     var alpha = select(in.color.a, 1.0, dissolve > 0.002) * tex_color.a;
     if (is_transmission) {
-        let fresnel = fresnel_schlick(n_dot_v, f0);
-        let avg_fresnel = (fresnel.x + fresnel.y + fresnel.z) / 3.0;
-        // 透過量 = transmission * (1 - fresnel反射率)
-        let transmittance = transmission * (1.0 - avg_fresnel);
-        alpha = 1.0 - transmittance;
+        alpha = glass_alpha;
     }
 
     // HDR/ポストプロセスモード(resolution.z>=0.5)では tonemap/gamma を合成シェーダに任せ、

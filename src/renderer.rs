@@ -10,7 +10,7 @@ use tracing::info;
 use wgpu::util::DeviceExt;
 
 use crate::{
-    Camera, CameraUniform, GpuLight, GpuVertex, InstanceData,
+    Camera, CameraUniform, Environment, GpuLight, GpuVertex, InstanceData,
     Light, LightHeader, LightKind, LightStorageData, LightUniform, LineVertex, TextureManager,
     RenderMesh, GaussianCloud,
     pipeline,
@@ -387,7 +387,7 @@ pub struct Renderer {
     skin_params: [f32; 4],
     /// レンダリングFX [髪異方性, 瞳角膜艶, グレード強度, 予備]。毎フレーム camera uniform へ注入。
     fx_params: [f32; 4],
-    /// レンダリングFX2 [リムライト, DoF量, 予備, 予備]。毎フレーム camera uniform へ注入。
+    /// レンダリングFX2 [リムライト, DoF量, 濡れデバッグ, 使わない]。毎フレーム camera uniform へ注入。
     fx_params2: [f32; 4],
     /// 溶解の焼き点 [world x, y, z, 熱(0..1)]。毎フレーム camera uniform へ注入。
     melt: [f32; 4],
@@ -401,6 +401,9 @@ pub struct Renderer {
     light_uniform_buffer: wgpu::Buffer,
     light_bind_group: wgpu::BindGroup,
     pub light_bind_group_layout: wgpu::BindGroupLayout,
+    /// 金属や艶のある物に映り込む周りの景色（group 1）と、もう景色を入れたか
+    environment_texture: wgpu::Texture,
+    environment_ready: bool,
     // Group 2: Textures
     pub texture_manager: TextureManager,
     // Pipelines
@@ -621,6 +624,20 @@ impl Renderer {
             );
         }
 
+        // 周りの景色も、影と同じ理由で group 1 に同居させる。中身は `set_environment` で入れる
+        let environment_texture = Environment::create_texture(&device);
+        let environment_view = environment_texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::Cube),
+            ..Default::default()
+        });
+        let environment_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Environment Sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+
         let light_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("Light Bind Group Layout"),
@@ -661,6 +678,22 @@ impl Renderer {
                         },
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::Cube,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 5,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
                 ],
             });
 
@@ -683,6 +716,14 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: shadow_vp_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&environment_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(&environment_sampler),
                 },
             ],
         });
@@ -852,6 +893,8 @@ impl Renderer {
             light_uniform_buffer,
             light_bind_group,
             light_bind_group_layout,
+            environment_texture,
+            environment_ready: false,
             texture_manager,
             main_pipeline,
             transparent_pipeline,
@@ -1165,6 +1208,7 @@ impl Renderer {
         uniform.skin_params = self.skin_params;
         uniform.fx_params = self.fx_params;
         uniform.fx_params2 = self.fx_params2;
+        uniform.fx_params2[3] = f32::from(self.quality_settings.ibl);
         uniform.melt = self.melt;
         uniform.fog_params = self.fog_params;
         uniform.fog_color = self.fog_color;
@@ -1198,7 +1242,7 @@ impl Renderer {
         self.fx_params = p;
     }
 
-    /// レンダリングFX2をセット [リムライト強度, DoF量, 予備, 予備]。
+    /// レンダリングFX2をセット [リムライト強度, DoF量, 濡れデバッグ, 使わない（品質設定の `ibl` が入る）]。
     /// 次の update_camera で camera uniform に反映される（pbr=リム, composite=DoF）。
     pub fn set_fx_params2(&mut self, p: [f32; 4]) {
         self.fx_params2 = p;
@@ -1222,6 +1266,13 @@ impl Renderer {
     pub fn update_lights(&mut self, ambient_color: [f32; 3], lights: &[Light], _dark_room: bool) {
         let uniform = LightUniform::from_lights(ambient_color, lights);
         self.queue.write_buffer(&self.light_uniform_buffer, 0, bytemuck::bytes_of(&uniform));
+    }
+
+    /// 金属や艶のある物に映り込む、周りの景色を入れ替える。品質設定の `ibl` が ON の間だけ効く。
+    /// 明るさは `update_lights` の環境光に比例する（景色の側は、全方向の平均を 1 に揃えてある）。
+    pub fn set_environment(&mut self, environment: &Environment) {
+        environment.write(&self.queue, &self.environment_texture);
+        self.environment_ready = true;
     }
 
     // ── シャドウマップ（方向光 light[0]）──
@@ -2159,6 +2210,10 @@ impl Renderer {
             || self.quality_settings.edge_bevel != settings.edge_bevel;
 
         self.quality_settings = settings.clone();
+
+        if settings.ibl && !self.environment_ready {
+            self.set_environment(Environment::shared_default());
+        }
 
         // 影の ON/OFF を実際に反映する。従来は settings.shadow を保存するだけで深度パスが一度も
         // 走らず、品質設定の「影」が無効なノブになっていた（＝方向光の影が一枚も落ちない原因）。
