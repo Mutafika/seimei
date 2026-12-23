@@ -2050,7 +2050,7 @@ fn fs_edge_bevel(in: VertexOutput) -> @location(0) f32 {
 
     // 法線の急変はハイライト（エッジベベル）
     // 深度不連続はシルエットエッジ（ハイライトなし）
-    let is_depth_edge = step(0.01, depth_diff);
+    let is_depth_edge = step(0.02, depth_diff);
     let edge_strength = smoothstep(0.1, 0.5, normal_diff) * (1.0 - is_depth_edge);
 
     // 1.0=変化なし、1.0+α=ハイライト追加
@@ -2123,9 +2123,9 @@ fn fs_ssao(in: VertexOutput) -> @location(0) f32 {
         }
 
         let sample_depth = textureSample(depth_tex, samp, sample_uv);
-        let range_check = smoothstep(0.0, 1.0, radius / abs(depth - sample_depth + 0.001));
+        let range_check = smoothstep(0.0, 1.0, 2.0 * radius / abs(depth - sample_depth + 0.002));
 
-        if (sample_depth < depth - 0.001) {
+        if (sample_depth < depth - 0.002) {
             occlusion += range_check;
         }
     }
@@ -2322,7 +2322,7 @@ fn dof_color(uv: vec2<f32>, sharp: vec3<f32>) -> vec3<f32> {
             focus = min(focus, textureLoad(depth_tex, p, 0));
         }
     }
-    let K = 30.0;
+    let K = 15.0;
     let here = textureLoad(depth_tex, clamp(vec2<i32>(uv * res), lo, hi), 0);
     let coc = clamp((here - focus) * K, 0.0, 1.0);
     if (coc < 0.02) { return sharp; }
@@ -2712,7 +2712,8 @@ fn depth_at(px: vec2<f32>, ddims: vec2<f32>) -> f32 {
     return textureLoad(depth_tex, ci, 0);
 }
 
-// #3: 深度の不連続(シルエット)を 0..1 のエッジ強度で返す。深度は非線形なので相対差で評価。
+// #3: 深度の不連続(シルエット)を 0..1 のエッジ強度で返す。深度は非線形で奥ほど差が縮むので、
+// 深度そのもので割って均す。分母の 1.0 は、近い面（深度 0 付近）で割り算が暴れて一面が輪郭になるのを防ぐ下駄。
 fn depth_edge(center_px: vec2<f32>, cell: f32) -> f32 {
     let ddims = vec2<f32>(textureDimensions(depth_tex));
     let dc = depth_at(center_px, ddims);
@@ -2721,7 +2722,7 @@ fn depth_edge(center_px: vec2<f32>, cell: f32) -> f32 {
     let du = depth_at(center_px - vec2<f32>(0.0, cell), ddims);
     let dd = depth_at(center_px + vec2<f32>(0.0, cell), ddims);
     let g = abs(dc - dl) + abs(dc - dr) + abs(dc - du) + abs(dc - dd);
-    let rel = g / (dc + 0.001);
+    let rel = g / (dc + 1.0);
     return smoothstep(0.01, 0.05, rel);
 }
 

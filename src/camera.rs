@@ -51,24 +51,16 @@ impl Camera {
         DMat4::look_at_rh(eye, target, up)
     }
 
-    /// プロジェクション行列（wgpu NDC: z 0..1 補正済み）
+    /// プロジェクション行列（wgpu の NDC: 奥行き 0..1）。
+    /// 透視は `near` の面が 0・`far` の面が 1。正投影は `near` より手前も写す（[`orthographic`]）
     pub fn projection_matrix(&self) -> DMat4 {
-        let proj = if self.is_orthographic {
+        let base = if self.is_orthographic {
             let half_w = self.ortho_width / 2.0;
-            let half_h = half_w / self.aspect;
-            DMat4::orthographic_rh(-half_w, half_w, -half_h, half_h, self.near, self.far)
+            orthographic(half_w, half_w / self.aspect, self.near, self.far)
         } else {
-            let fov_rad = self.fov.to_radians();
-            DMat4::perspective_rh(fov_rad, self.aspect, self.near, self.far)
+            // glam の perspective_rh は wgpu と同じ 0..1（-1..1 は perspective_rh_gl の方）。補正は要らない
+            DMat4::perspective_rh(self.fov.to_radians(), self.aspect, self.near, self.far)
         };
-        // glam の perspective_rh は OpenGL NDC (z: -1..1)。wgpu は z: 0..1。
-        let opengl_to_wgpu = DMat4::from_cols_array(&[
-            1.0, 0.0, 0.0, 0.0,
-            0.0, 1.0, 0.0, 0.0,
-            0.0, 0.0, 0.5, 0.0,
-            0.0, 0.0, 0.5, 1.0,
-        ]);
-        let base = opengl_to_wgpu * proj;
 
         // レンズシフト: クリップ空間で平行移動 T を左から掛けると
         // T*clip = (x + sx*w, y + sy*w, z, w) となり、NDC が (sx, sy) ずれる。
@@ -84,6 +76,16 @@ impl Camera {
                 sx, sy, 0.0, 1.0,
             ]);
             shift * base
+        }
+    }
+
+    /// 深度バッファの値（0..1）を、視点からの奥行き（視線方向の距離・世界単位）へ戻す関数を作る。
+    /// 描いた行列そのものの逆で戻すので、透視でも正投影でも描画と食い違わない
+    pub fn depth_to_distance(&self) -> impl Fn(f64) -> f64 + use<> {
+        let inverse = self.projection_matrix().inverse();
+        move |depth| {
+            let p = inverse * DVec4::new(0.0, 0.0, depth, 1.0);
+            -p.z / p.w
         }
     }
 
@@ -469,19 +471,16 @@ impl Camera {
         };
 
         let view = DMat4::look_at_rh(light_pos, target, up);
-        let ortho = DMat4::orthographic_rh(
-            -scene_radius, scene_radius,
-            -scene_radius, scene_radius,
-            0.1, scene_radius * 4.0,
-        );
-        let opengl_to_wgpu = DMat4::from_cols_array(&[
-            1.0, 0.0, 0.0, 0.0,
-            0.0, 1.0, 0.0, 0.0,
-            0.0, 0.0, 0.5, 0.0,
-            0.0, 0.0, 0.5, 1.0,
-        ]);
-        opengl_to_wgpu * ortho * view
+        orthographic(scene_radius, scene_radius, 0.1, scene_radius * 4.0) * view
     }
+}
+
+/// 正投影の行列（wgpu の NDC: 奥行き 0..1）。`near` から `far` までと同じだけ、`near` より手前も写す。
+///
+/// 正投影は視点までの距離で大きさが変わらないので、視点が形の中に入ることも、影の光源より後ろに部材が
+/// あることも普通に起きる。`near` で切ると、それが黙って欠ける。
+fn orthographic(half_w: f64, half_h: f64, near: f64, far: f64) -> DMat4 {
+    DMat4::orthographic_rh(-half_w, half_w, -half_h, half_h, near - (far - near), far)
 }
 
 impl Default for Camera {
@@ -608,6 +607,60 @@ mod lens_shift_tests {
             (a.0 - b.0, a.1 - b.1)
         };
         assert!((d0.0 - d1.0).abs() < 1e-9 && (d0.1 - d1.1).abs() < 1e-9, "相対配置は不変");
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use super::*;
+
+    /// 視点から視線方向に `d` 離れた点の、深度バッファでの値
+    fn depth_at(cam: &Camera, d: f64) -> f64 {
+        let clip = cam.projection_matrix() * DVec4::new(0.0, 0.0, -d, 1.0);
+        clip.z / clip.w
+    }
+
+    /// 透視は near..far で wgpu の奥行き 0..1 を使い切る（ずれると near より手前が写る）
+    #[test]
+    fn perspective_fills_the_wgpu_depth_range() {
+        let cam = Camera::new();
+        assert!(depth_at(&cam, cam.near).abs() < 1e-9, "near: {}", depth_at(&cam, cam.near));
+        assert!((depth_at(&cam, cam.far) - 1.0).abs() < 1e-9, "far: {}", depth_at(&cam, cam.far));
+    }
+
+    /// 正投影は視点より後ろの形も写す（視点が形の中に入っても手前が欠けない）
+    #[test]
+    fn orthographic_keeps_what_is_behind_the_eye() {
+        let cam = Camera { is_orthographic: true, ..Camera::new() };
+        for d in [-cam.far * 0.9, -1000.0, 0.0, cam.near, cam.far] {
+            assert!((0.0..=1.0).contains(&depth_at(&cam, d)), "{d} 先: {}", depth_at(&cam, d));
+        }
+    }
+
+    /// 深度の値は、どちらの投影でも・レンズシフトがあっても、視点からの奥行きに戻る
+    #[test]
+    fn depth_turns_back_into_distance() {
+        for is_orthographic in [false, true] {
+            let cam = Camera { is_orthographic, lens_shift: (0.3, -0.2), ..Camera::new() };
+            let distance = cam.depth_to_distance();
+            for d in [cam.near, 950.0, 12_345.0, cam.far * 0.5] {
+                let got = distance(depth_at(&cam, d));
+                assert!((got - d).abs() < d * 1e-6, "正投影={is_orthographic}: {d} が {got} に戻った");
+            }
+        }
+    }
+
+    /// 影の行列は、光源より後ろの部材も箱に入れる（外れると、その部材の影だけ落ちない）
+    #[test]
+    fn light_matrix_keeps_casters_behind_the_light() {
+        let radius = 1000.0;
+        let down = Vec3D::new(0.0, 0.0, -1.0);
+        let vp = Camera::new().compute_light_view_proj(&down, &Point3::new(0.0, 0.0, 0.0), radius);
+        // 光源は中心から radius * 2 上に置かれる
+        for z in [-radius, 0.0, radius, radius * 2.5, radius * 5.0] {
+            let clip = vp * DVec4::new(0.0, 0.0, z, 1.0);
+            assert!((0.0..=1.0).contains(&(clip.z / clip.w)), "高さ {z}: {}", clip.z / clip.w);
+        }
     }
 }
 

@@ -2124,7 +2124,7 @@ impl Renderer {
             .map_err(|e| RendererError::Rendering(format!("深度の map 受信に失敗: {e}")))?
             .map_err(|e| RendererError::Rendering(format!("深度の map に失敗: {e}")))?;
 
-        let (near, far) = ((camera.near as f32).max(1e-6), camera.far as f32);
+        let distance = camera.depth_to_distance();
         let data = slice
             .get_mapped_range()
             .map_err(|e| RendererError::Rendering(format!("読み戻しの範囲を取れない: {e}")))?;
@@ -2134,11 +2134,7 @@ impl Renderer {
             for px in data[start..start + (width * 4) as usize].chunks_exact(4) {
                 let d = f32::from_le_bytes([px[0], px[1], px[2], px[3]]);
                 // wgpu のクリップ空間は 0..1。1.0 は何も描かれなかった画素。
-                linear.push(if d >= 1.0 {
-                    f32::INFINITY
-                } else {
-                    (near * far) / (far - d * (far - near))
-                });
+                linear.push(if d >= 1.0 { f32::INFINITY } else { distance(d as f64) as f32 });
             }
         }
         drop(data);
