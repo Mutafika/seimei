@@ -567,9 +567,11 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
 
     // テクスチャサンプリング
     let tex_color = textureSample(t_diffuse, s_diffuse, in.uv);
+    // テクスチャの a が表す被覆（穴・透け）。干渉膜だけは a が膜厚なので、被覆には使わない。
+    let coverage = select(tex_color.a, 1.0, model == M_IRIDESCENT);
 
     // アルファテスト
-    if (tex_color.a < 0.01) {
+    if (coverage < 0.01) {
         discard;
     }
 
@@ -1012,7 +1014,7 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     // ガラス: Fresnelベースの透過アルファ
     // 溶解中は in.color.a を溶け量に転用しているので、生き残った画素は不透明として出す
     // (穴は discard で表現済み。alpha を下げると blend パスで薄まってしまう)。
-    var alpha = select(in.color.a, 1.0, dissolve > 0.002) * tex_color.a;
+    var alpha = select(in.color.a, 1.0, dissolve > 0.002) * coverage;
     if (is_transmission) {
         alpha = glass_alpha;
     }
